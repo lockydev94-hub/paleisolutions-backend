@@ -165,10 +165,15 @@ async def create_invoice(
         business_address = payload.business_address or quotation.customer_gst_address
         gstin = payload.gstin or quotation.customer_gst_number
 
-    taxable_amount = round(quotation.subtotal_amount - quotation.discount_amount + quotation.adjustment_amount)
-    total_tax = quotation.tax_amount if invoice_type != InvoiceType.NON_GST else 0.0
-    cgst_amount = round(total_tax / 2) if invoice_type != InvoiceType.NON_GST else 0
-    sgst_amount = round(total_tax / 2) if invoice_type != InvoiceType.NON_GST else 0
+    # The quotation total is authoritative (it already includes discount, coupon
+    # and adjustment). Derive the taxable share back out so CGST + SGST cannot
+    # drift by a rupee on odd tax amounts.
+    total_amount = round(quotation.total_amount or 0)
+    total_tax = 0.0 if invoice_type == InvoiceType.NON_GST else round(quotation.tax_amount or 0, 2)
+    taxable_amount = round(total_amount - total_tax, 2)
+    cgst_half = round(total_tax / 2, 2)
+    cgst_amount = cgst_half
+    sgst_amount = round(total_tax - cgst_half, 2)
     igst_amount = 0.0
 
     if invoice_type == InvoiceType.GST_B2B and not (gstin and business_name and business_address):
@@ -199,8 +204,8 @@ async def create_invoice(
         cgst_amount=cgst_amount,
         sgst_amount=sgst_amount,
         igst_amount=igst_amount,
-        total_amount=round(taxable_amount + total_tax),
-        balance_amount=round(taxable_amount + total_tax),
+        total_amount=total_amount,
+        balance_amount=total_amount,
         notes=payload.notes,
     )
     db.add(invoice)

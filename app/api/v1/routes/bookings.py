@@ -16,6 +16,8 @@ from app.models.tracking import TrackingLocation
 from app.models.domain import Domain, DomainCity
 from app.models.city import City as CityModel
 from app.models.quotation import Quotation as QuotationModel, QuotationServiceItem, QuotationPartItem, QuotationAppliance
+from app.models.invoice import Invoice, InvoiceStatus
+from app.models.payment import PaymentTransaction, PaymentStatus
 from app.services.invoice_numbering import generate_invoice_number
 from app.api.v1.schemas.booking import (
     CreateBookingRequest, UpdateBookingRequest,
@@ -143,6 +145,28 @@ async def _cancel_booking(db: AsyncSession, booking: Booking, user_id: str, reas
     NON_CANCELLABLE = [BookingStatus.COMPLETED, BookingStatus.CANCELLED, BookingStatus.CLOSED, BookingStatus.SETTLED]
     if booking.status in NON_CANCELLABLE:
         raise HTTPException(status_code=400, detail=f"Cannot cancel booking in {booking.status.value} state")
+
+    # An unpaid generated invoice is voided with the booking. Captured money must
+    # be refunded/reversed first so cancellation can never erase a payment.
+    booking_invoices = (await db.execute(
+        select(Invoice).where(Invoice.booking_id == booking.id, Invoice.is_active == True)
+    )).scalars().all()
+    if booking_invoices:
+        captured = (await db.execute(
+            select(func.count()).select_from(PaymentTransaction).where(
+                PaymentTransaction.invoice_id.in_([inv.id for inv in booking_invoices]),
+                PaymentTransaction.status.notin_([PaymentStatus.FAILED, PaymentStatus.CANCELLED]),
+            )
+        )).scalar_one() or 0
+        if captured:
+            raise HTTPException(
+                status_code=400,
+                detail="This booking has recorded payments. Refund or cancel the payments before cancelling the booking.",
+            )
+        for inv in booking_invoices:
+            inv.status = InvoiceStatus.CANCELLED
+            inv.balance_amount = 0
+
     # Implement 5: Return office stock parts to technician before cancelling
     await _return_office_stock_on_cancel(db, booking)
     booking.status = BookingStatus.CANCELLED

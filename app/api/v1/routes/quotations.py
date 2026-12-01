@@ -24,6 +24,8 @@ from app.api.v1.schemas.quotation import (
 )
 from app.models.booking import Booking, BookingStatus
 from app.models.customer import Customer
+from app.models.invoice import Invoice, InvoiceStatus, InvoiceType
+from app.models.payment import PaymentStatus, PaymentTransaction
 from app.models.quotation import (
     PartSource,
     Quotation,
@@ -199,6 +201,70 @@ def _broadcast_quotation(quotation: Quotation, event_type: str, actor_user_id: s
     room = booking_room(str(quotation.booking_id))
     track_task(publish_event(room, event_type, payload))
     track_task(publish_event(ADMIN_BOOKINGS_ROOM, event_type, payload))
+
+
+async def _sync_linked_invoice_from_quotation(
+    db: AsyncSession, quotation: Quotation, booking: Booking | None = None
+) -> Invoice | None:
+    """Refresh a linked draft invoice after an edited quotation is re-approved.
+
+    Only unpaid invoices can reach here (revert-to-draft blocks captured
+    payments), so totals and the balance can be replaced safely. Split tax in
+    paise so CGST + SGST always equals the quotation tax exactly.
+    """
+    invoice = (await db.execute(
+        select(Invoice).where(
+            Invoice.quotation_id == quotation.id,
+            Invoice.is_active == True,
+        )
+    )).scalar_one_or_none()
+    if not invoice:
+        return None
+
+    captured = (await db.execute(
+        select(func.count()).select_from(PaymentTransaction).where(
+            PaymentTransaction.invoice_id == invoice.id,
+            PaymentTransaction.status.notin_([PaymentStatus.FAILED, PaymentStatus.CANCELLED]),
+        )
+    )).scalar_one() or 0
+    if captured or invoice.status in (InvoiceStatus.PAID, InvoiceStatus.PARTIALLY_PAID):
+        raise HTTPException(
+            status_code=400,
+            detail="This invoice already has recorded payments. Cancel/refund those payments before editing the quotation.",
+        )
+
+    tax_mode = (getattr(quotation, "tax_mode", "B2C") or "B2C").upper()
+    invoice.invoice_type = (
+        InvoiceType.NON_GST if tax_mode == "NONE"
+        else InvoiceType.GST_B2B if tax_mode == "B2B"
+        else InvoiceType.GST_B2C
+    )
+    total = round(quotation.total_amount or 0)
+    tax = 0.0 if tax_mode == "NONE" else round(quotation.tax_amount or 0, 2)
+    taxable = round(total - tax, 2)
+    half = round(tax / 2, 2)
+    invoice.taxable_amount = taxable
+    invoice.cgst_amount = half
+    invoice.sgst_amount = round(tax - half, 2)
+    invoice.igst_amount = 0.0
+    invoice.total_amount = total
+    invoice.balance_amount = total
+    invoice.status = InvoiceStatus.GENERATED
+    invoice.paid_at = None
+    if tax_mode == "B2B":
+        invoice.gstin = quotation.customer_gst_number
+        invoice.business_name = quotation.customer_gst_name
+        invoice.business_address = quotation.customer_gst_address
+    else:
+        invoice.gstin = None
+        invoice.business_name = None
+        invoice.business_address = None
+
+    if booking:
+        booking.base_amount = taxable
+        booking.gst_amount = tax
+        booking.total_amount = total
+    return invoice
 
 
 @router.post("", summary="Create quotation")
@@ -527,17 +593,54 @@ async def revert_quotation_to_draft(
     db: AsyncSession = Depends(get_db),
 ):
     quotation = await _get_quotation_or_404(db, quotation_id)
-    allowed = {QuotationStatus.SUBMITTED, QuotationStatus.APPROVED, QuotationStatus.REJECTED}
+    allowed = {
+        QuotationStatus.SUBMITTED, QuotationStatus.APPROVED,
+        QuotationStatus.REJECTED, QuotationStatus.CONVERTED_TO_INVOICE,
+    }
     if quotation.status not in allowed:
         raise HTTPException(status_code=400, detail=f"Cannot revert quotation in status {quotation.status.value} to draft")
+
+    # Editing an invoiced quotation is allowed only while its invoice is unpaid.
+    # The invoice is marked DRAFT and recalculated automatically on re-approval.
+    linked_invoice = (await db.execute(
+        select(Invoice).where(
+            Invoice.quotation_id == quotation.id,
+            Invoice.is_active == True,
+        )
+    )).scalar_one_or_none()
+    if linked_invoice:
+        if current_user["role"] not in {"SUPER_ADMIN", "ADMIN", "CCO"}:
+            raise HTTPException(
+                status_code=403,
+                detail="Only admin/CCO can reopen an invoiced quotation. Ask the office to correct it.",
+            )
+        captured = (await db.execute(
+            select(func.count()).select_from(PaymentTransaction).where(
+                PaymentTransaction.invoice_id == linked_invoice.id,
+                PaymentTransaction.status.notin_([PaymentStatus.FAILED, PaymentStatus.CANCELLED]),
+            )
+        )).scalar_one() or 0
+        if captured or linked_invoice.status in (InvoiceStatus.PAID, InvoiceStatus.PARTIALLY_PAID):
+            raise HTTPException(
+                status_code=400,
+                detail="This invoice has recorded payments. Refund/cancel the payments before reopening the quotation for editing.",
+            )
+        linked_invoice.status = InvoiceStatus.DRAFT
+
     quotation.status = QuotationStatus.DRAFT
     quotation.submitted_at = None
     quotation.approved_at = None
     quotation.approved_by = None
-    await _add_status_log(db, quotation, current_user["user_id"], "Reverted to DRAFT for editing")
+    note = "Reverted to DRAFT for editing"
+    if linked_invoice:
+        note += f" — invoice {linked_invoice.invoice_number} marked DRAFT and will be refreshed on approval"
+    await _add_status_log(db, quotation, current_user["user_id"], note)
     await db.commit()
     _broadcast_quotation(quotation, WSEvent.QUOTATION_UPDATED, current_user["user_id"])
-    return success_response(data=_quotation_summary(quotation), message="Quotation reverted to DRAFT")
+    return success_response(
+        data={**_quotation_summary(quotation), "invoice_reopen": bool(linked_invoice)},
+        message="Quotation reopened for editing" + (" — linked invoice will update on approval" if linked_invoice else ""),
+    )
 
 @router.post("/{quotation_id}/submit", summary="Submit quotation")
 async def submit_quotation(
@@ -676,7 +779,13 @@ async def approve_quotation(
                 changed_by=UUID(current_user["user_id"]),
                 notes=f"Quotation {quotation.quotation_number} approved — booking ready for repair",
             ))
-    await _add_status_log(db, quotation, current_user["user_id"], payload.notes or "Quotation approved")
+    # If this quotation was reopened after invoicing, refresh the unpaid linked
+    # invoice from the edited quotation so the PDF and ledger stay identical.
+    linked_invoice = await _sync_linked_invoice_from_quotation(db, quotation, booking)
+    approval_note = payload.notes or "Quotation approved"
+    if linked_invoice:
+        approval_note += f" — invoice {linked_invoice.invoice_number} recalculated from updated quotation"
+    await _add_status_log(db, quotation, current_user["user_id"], approval_note)
     await db.commit()
     _broadcast_quotation(quotation, WSEvent.QUOTATION_UPDATED, current_user["user_id"])
     # Bug 6 fix: also broadcast a dedicated QUOTATION_APPROVED event so captain app
