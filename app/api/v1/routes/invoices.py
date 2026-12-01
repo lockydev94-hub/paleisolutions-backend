@@ -577,6 +577,8 @@ def _build_invoice_pdf(invoice, booking, customer, domain_profile, services, par
     gstin      = (dp.gstin if dp else None)
     # Customer's B2B GSTIN (shown in Bill To section if B2B invoice)
     cust_gstin = getattr(invoice, "gstin", None)
+    _inv_type_value = str(getattr(invoice.invoice_type, "value", invoice.invoice_type) or "")
+    _is_non_gst = _inv_type_value == "NON_GST"
     pan        = (dp.pan_number if dp else None)
     phone      = (dp.support_phone if dp else None)
     email      = (dp.support_email if dp else None)
@@ -646,7 +648,7 @@ def _build_invoice_pdf(invoice, booking, customer, domain_profile, services, par
     contact_str = "  |  ".join(filter(None, [phone, email]))
     if contact_str:
         biz_col.append(Paragraph(contact_str, sH_phone))
-    gst_str = "  |  ".join(filter(None,
+    gst_str = "" if _is_non_gst else "  |  ".join(filter(None,
         [f"GSTIN: {gstin}" if gstin else None,
          f"PAN: {pan}" if pan else None]))
     if gst_str:
@@ -659,8 +661,7 @@ def _build_invoice_pdf(invoice, booking, customer, domain_profile, services, par
     status_label = "PAID" if is_paid else "PAYMENT PENDING"
     status_bg = GREEN if is_paid else ORANGE
 
-    _inv_type_value = str(getattr(invoice.invoice_type, "value", invoice.invoice_type) or "")
-    badge_title = "INVOICE" if _inv_type_value == "NON_GST" else "TAX INVOICE"
+    badge_title = "INVOICE" if _is_non_gst else "TAX INVOICE"
     badge_rows = [
         [Paragraph(badge_title, sB_title)],
         [Paragraph(invoice.invoice_number, sB_num)],
@@ -733,8 +734,8 @@ def _build_invoice_pdf(invoice, booking, customer, domain_profile, services, par
         if _city_state: _addr_parts.append(_city_state)
         for _aline in _addr_parts:
             bill_content.append(Paragraph(_aline, sS_sub))
-    # Show customer's B2B GSTIN if it's a GST B2B invoice
-    if cust_gstin:
+    # Show customer's B2B GSTIN only on tax invoices
+    if cust_gstin and not _is_non_gst:
         bill_content.append(Paragraph(f"GSTIN: {cust_gstin}", sS_sub))
     # Show customer's B2B business name/address if available
     inv_biz_name = getattr(invoice, "business_name", None)
@@ -752,10 +753,11 @@ def _build_invoice_pdf(invoice, booking, customer, domain_profile, services, par
         if booking.scheduled_date:
             bk_content.append(Paragraph(
                 f"Scheduled: {booking.scheduled_date.strftime('%d %b %Y')}", sS_sub))
-    inv_type_str = (getattr(invoice.invoice_type, "value", "GST_B2C")
-                    .replace("_", " ").title()
-                    if getattr(invoice, "invoice_type", None) else "GST Invoice")
-    bk_content.append(Paragraph(f"Type: {inv_type_str}", sS_sub))
+    if not _is_non_gst:
+        inv_type_str = (getattr(invoice.invoice_type, "value", "GST_B2C")
+                        .replace("_", " ").title()
+                        if getattr(invoice, "invoice_type", None) else "GST Invoice")
+        bk_content.append(Paragraph(f"Type: {inv_type_str}", sS_sub))
 
     info_t = Table([[bill_content, bk_content]], colWidths=[W/2, W/2])
     info_t.setStyle(TableStyle([
@@ -866,10 +868,7 @@ def _build_invoice_pdf(invoice, booking, customer, domain_profile, services, par
     adjustment      = float(getattr(_q, "adjustment_amount", 0) or 0)
     tax_pct         = float(getattr(_q, "tax_percent", 18.0) or 18.0)
 
-    # Determine invoice type for GST/Non-GST display
-    _inv_type_raw = str(getattr(getattr(invoice, "invoice_type", None), "value", None) or
-                        getattr(invoice, "invoice_type", None) or "GST_B2C")
-    _is_non_gst = (_inv_type_raw == "NON_GST")
+    # _is_non_gst was resolved before the header so tax identity fields are omitted.
 
     # Build services_subtotal (line items before charges)
     _svc_items_total = sum(s["total_price"] for s in services) + sum(p["total_price"] for p in parts)
@@ -901,9 +900,6 @@ def _build_invoice_pdf(invoice, booking, customer, domain_profile, services, par
             tot_rows.append([Paragraph("IGST (18%)", sTLbl), Paragraph(f"INR {igst:,.2f}", sTVal)])
         elif total_gst > 0 and not (cgst or sgst):
             tot_rows.append([Paragraph("GST", sTLbl), Paragraph(f"INR {total_gst:,.2f}", sTVal)])
-    else:
-        # Non-GST invoice — show a note
-        tot_rows.append([Paragraph("Tax", sTLbl), Paragraph("NIL (Non-Taxable)", sTVal)])
     # Grand total
     tot_rows.append([Paragraph("TOTAL", sTGLbl), Paragraph(f"INR {total:,.2f}", sTGVal)])
 

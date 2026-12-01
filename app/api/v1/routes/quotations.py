@@ -2297,6 +2297,8 @@ def _build_quotation_pdf(quotation, booking, customer, domain_profile, services,
     logo_url  = dp.get("logo_url") or None
     gstin     = dp.get("gstin") or None
     pan       = dp.get("pan_number") or None
+    _qt_tax_mode = str(getattr(quotation, "tax_mode", "B2C") or "B2C").upper()
+    _qt_is_non_gst = _qt_tax_mode == "NONE"
     phone     = dp.get("support_phone") or None
     email_str = dp.get("support_email") or None
     # Address from profile
@@ -2404,7 +2406,7 @@ def _build_quotation_pdf(quotation, booking, customer, domain_profile, services,
     contact = "  |  ".join(filter(None, [phone, email_str]))
     if contact:
         biz_col.append(Paragraph(contact, sH_addr))
-    gst_str = "  |  ".join(filter(None, [
+    gst_str = "" if _qt_is_non_gst else "  |  ".join(filter(None, [
         f"GSTIN: {gstin}" if gstin else None,
         f"PAN: {pan}"     if pan    else None,
     ]))
@@ -2609,9 +2611,7 @@ def _build_quotation_pdf(quotation, booking, customer, domain_profile, services,
                         _labour_chrg + _service_chrg)
         subtotal = _items_total if _items_total > 0 else (total - tax_amt + disc + coupon_disc + abs(adj))
 
-    # Determine GST mode from quotation
-    _qt_tax_mode   = str(getattr(quotation, "tax_mode", "B2C") or "B2C").upper()
-    _qt_is_non_gst = (_qt_tax_mode == "NONE")
+    # _qt_is_non_gst was resolved before the header so tax identity fields are omitted.
 
     _red_style   = S("QDisc",  9, rl_colors.HexColor("#DC2626"), align=2)
     _green_style = S("QAdj+",  9, rl_colors.HexColor("#16A34A"), align=2)
@@ -2648,10 +2648,6 @@ def _build_quotation_pdf(quotation, booking, customer, domain_profile, services,
             lbl = f"Tax ({tax_pct:.0f}%)" if tax_pct > 0 else "Tax"
             tot_rows.append([Paragraph(lbl, sTLbl),
                              Paragraph(f"INR {tax_amt:,.2f}", sTVal)])
-    elif _qt_is_non_gst:
-        # Non-GST / Tax Exempted — show a clear note
-        tot_rows.append([Paragraph("Tax", sTLbl),
-                         Paragraph("NIL (Non-Taxable / Tax Exempted)", sTVal)])
 
     # Grand total row (highlighted)
     tot_rows.append([Paragraph("TOTAL AMOUNT", sTGLbl),
