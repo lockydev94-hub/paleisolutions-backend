@@ -873,13 +873,21 @@ def _build_invoice_pdf(invoice, booking, customer, domain_profile, services, par
     # Build services_subtotal (line items before charges)
     _svc_items_total = sum(s["total_price"] for s in services) + sum(p["total_price"] for p in parts)
 
+    # invoice.taxable_amount is already net of quotation discounts. Use the
+    # quotation's gross subtotal when available so the printed subtotal,
+    # discount and total reconcile correctly.
+    display_subtotal = taxable
+    _q_subtotal = float(getattr(_q, "subtotal_amount", 0) or 0)
+    if _q is not None and _q_subtotal > 0:
+        display_subtotal = _q_subtotal
+
     tot_rows = []
     # Show labour/service charges as separate line items if non-zero
     if labour_charges > 0:
         tot_rows.append([Paragraph("Labour Charges", sTLbl), Paragraph(f"INR {labour_charges:,.2f}", sTVal)])
     if service_charges > 0:
         tot_rows.append([Paragraph("Service Charges", sTLbl), Paragraph(f"INR {service_charges:,.2f}", sTVal)])
-    tot_rows.append([Paragraph("Subtotal", sTLbl), Paragraph(f"INR {taxable:,.2f}", sTVal)])
+    tot_rows.append([Paragraph("Subtotal", sTLbl), Paragraph(f"INR {display_subtotal:,.2f}", sTVal)])
     if discount > 0:
         tot_rows.append([Paragraph("Discount", sTDLbl), Paragraph(f"- INR {discount:,.2f}", sTDVal)])
     if coupon_discount > 0:
