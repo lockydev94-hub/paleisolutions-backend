@@ -952,10 +952,15 @@ async def list_bookings(
     per_page: int = Query(20, ge=1, le=100),
     status: str = Query(None),
     exclude_status: str = Query(None),
+    action_required: bool = Query(False, description="Only bookings that still need admin action"),
     priority: str = Query(None),
+    source: str = Query(None),
     search: str = Query(None),
     date_from: str = Query(None),
     date_to: str = Query(None),
+    created_from: str = Query(None, description="Created on/after YYYY-MM-DD (IST)"),
+    created_to: str = Query(None, description="Created on/before YYYY-MM-DD (IST)"),
+    unassigned: bool = Query(False, description="Only bookings with no technician assigned"),
     customer_id: str = Query(None),
     technician_id: str = Query(None, description="Filter by technician UUID, or 'unassigned' [Admin/CCO]"),
     sort_by: str = Query("smart", description="smart|created_at|scheduled_date|priority|status"),
@@ -1012,15 +1017,31 @@ async def list_bookings(
             q = q.where(Booking.status == BookingStatus(statuses[0]))
         elif len(statuses) > 1:
             q = q.where(Booking.status.in_([BookingStatus(s) for s in statuses]))
-    # exclude_status: hide completed/closed/paid records from default CCO list view
+    # exclude_status: hide records from a caller-specific list view
     if exclude_status:
         ex_statuses = [s.strip() for s in exclude_status.split(",") if s.strip()]
         try:
             q = q.where(Booking.status.notin_([BookingStatus(s) for s in ex_statuses]))
         except Exception:
             pass
+    # Needs-action queue: settled, closed and cancelled work is finished for admin.
+    # This is an exclusion (not a status whitelist) so newly added workflow
+    # statuses can never silently fall out of the queue.
+    if action_required:
+        q = q.where(Booking.status.notin_([
+            BookingStatus.CLOSED,
+            BookingStatus.SETTLED,
+            BookingStatus.CANCELLED,
+        ]))
     if priority:
         q = q.where(Booking.priority == priority)
+    if source:
+        try:
+            q = q.where(Booking.source == BookingSource(source.strip()))
+        except ValueError:
+            pass
+    if unassigned:
+        q = q.where(Booking.technician_id == None)  # noqa: E711
     if search:
         s = f"%{search.strip()}%"
         q = q.where(or_(
@@ -1030,6 +1051,8 @@ async def list_bookings(
             Booking.service_name.ilike(s),
             Service.name.ilike(s),
             Technician.name.ilike(s),
+            Booking.city.ilike(s),
+            CityModel.name.ilike(s),
         ))
     if date_from:
         # Cast the stored DateTime to DATE for exact-day comparison regardless of
@@ -1039,6 +1062,22 @@ async def list_bookings(
     if date_to:
         from sqlalchemy import cast as sa_cast, Date as SADate
         q = q.where(sa_cast(Booking.scheduled_date, SADate) <= datetime.fromisoformat(date_to).date())
+    # created_at is stored in UTC; interpret the date input in IST and compare
+    # against the UTC instant so "Today" matches the admin's calendar day.
+    from datetime import date as _date, time as _time, timezone as _timezone, timedelta as _timedelta
+    _IST = _timezone(_timedelta(hours=5, minutes=30))
+    if created_from:
+        try:
+            _start = datetime.combine(_date.fromisoformat(created_from), _time.min, tzinfo=_IST)
+            q = q.where(Booking.created_at >= _start)
+        except ValueError:
+            pass
+    if created_to:
+        try:
+            _end = datetime.combine(_date.fromisoformat(created_to), _time.min, tzinfo=_IST) + _timedelta(days=1)
+            q = q.where(Booking.created_at < _end)
+        except ValueError:
+            pass
 
     # Count using the same fully-scoped query (role filters + status filters applied).
     # Wrap q as a subquery and count from it so role-based WHERE clauses
