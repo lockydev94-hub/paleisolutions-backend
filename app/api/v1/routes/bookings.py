@@ -1348,9 +1348,12 @@ async def _booking_delete_snapshot(db: AsyncSession, booking: Booking) -> dict:
             {"bid": bid},
         )).scalar_one()
 
-    wallet_txns = (await db.execute(
-        select(WalletTransaction).where(WalletTransaction.reference_id == str(bid))
-    )).scalars().all()
+    # Raw SQL: some production databases have the legacy `type` column while
+    # others only have `transaction_type`, so selecting the ORM entity can fail.
+    wallet_txns = (await db.execute(_sql_text(
+        "SELECT id, wallet_id, transaction_type, amount, description, created_at "
+        "FROM wallet_transactions WHERE reference_id = :rid"
+    ), {"rid": str(bid)})).mappings().all()
     quotation_repeat_links = (await db.execute(_sql_text(
         "SELECT count(*) FROM quotation_appliances WHERE repeat_booking_id = :bid"
     ), {"bid": bid})).scalar_one()
@@ -1397,11 +1400,11 @@ async def _booking_delete_snapshot(db: AsyncSession, booking: Booking) -> dict:
     wallet_adjustments = {}
     wallet_txn_rows = []
     for txn in wallet_txns:
-        txn_type = (txn.transaction_type or txn.type or "").upper()
+        txn_type = (txn["transaction_type"] or "").upper()
         is_credit = txn_type == "CREDIT"
-        amount = float(txn.amount or 0)
-        adj = wallet_adjustments.setdefault(txn.wallet_id, {
-            "wallet_id": str(txn.wallet_id), "credit_total": 0.0, "debit_total": 0.0,
+        amount = float(txn["amount"] or 0)
+        adj = wallet_adjustments.setdefault(txn["wallet_id"], {
+            "wallet_id": str(txn["wallet_id"]), "credit_total": 0.0, "debit_total": 0.0,
             "balance_delta": 0.0, "total_earned_delta": 0.0,
         })
         if is_credit:
@@ -1411,11 +1414,11 @@ async def _booking_delete_snapshot(db: AsyncSession, booking: Booking) -> dict:
         else:
             adj["debit_total"] += amount
             adj["balance_delta"] += amount
-        w = wallet_map.get(txn.wallet_id)
+        w = wallet_map.get(txn["wallet_id"])
         wallet_txn_rows.append({
-            "id": str(txn.id), "wallet_id": str(txn.wallet_id),
+            "id": str(txn["id"]), "wallet_id": str(txn["wallet_id"]),
             "transaction_type": txn_type or "DEBIT", "amount": amount,
-            "description": txn.description, "created_at": iso(txn.created_at),
+            "description": txn["description"], "created_at": iso(txn["created_at"]),
             "technician_name": tech_map.get(w.technician_id).name if w and w.technician_id in tech_map else None,
         })
 
@@ -1580,22 +1583,22 @@ async def permanently_delete_booking(
     ), {"bid": bid})).scalars().all()
 
     # Reverse wallet ledger entries for this booking before deleting them.
-    wallet_txns = (await db.execute(
-        select(WalletTransaction).where(WalletTransaction.reference_id == str(bid))
-    )).scalars().all()
-    wallet_ids = {t.wallet_id for t in wallet_txns}
+    wallet_txns = (await db.execute(_sql_text(
+        "SELECT id, wallet_id, transaction_type, amount FROM wallet_transactions WHERE reference_id = :rid"
+    ), {"rid": str(bid)})).mappings().all()
+    wallet_ids = {t["wallet_id"] for t in wallet_txns}
     wallets = (await db.execute(select(Wallet).where(Wallet.id.in_(wallet_ids)))).scalars().all() if wallet_ids else []
     wallet_map = {w.id: w for w in wallets}
     for txn in wallet_txns:
-        w = wallet_map.get(txn.wallet_id)
+        w = wallet_map.get(txn["wallet_id"])
         if not w:
             continue
-        is_credit = ((txn.transaction_type or txn.type or "").upper() == "CREDIT")
-        amount = float(txn.amount or 0)
+        is_credit = ((txn["transaction_type"] or "").upper() == "CREDIT")
+        amount = float(txn["amount"] or 0)
         w.balance = round(float(w.balance or 0) + (amount if not is_credit else -amount), 2)
         if is_credit:
             w.total_earned = round(max(0.0, float(w.total_earned or 0) - amount), 2)
-        await db.delete(txn)
+    await db.execute(_sql_text("DELETE FROM wallet_transactions WHERE reference_id = :rid"), {"rid": str(bid)})
 
     async def _safe(label: str, sql: str, params: dict | None = None):
         sp = f"sp_del_{label}"
