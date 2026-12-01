@@ -1978,15 +1978,19 @@ async def reschedule_booking(booking_id: UUID, payload: RescheduleBookingRequest
 # ── ASSIGN TECHNICIAN ──────────────────────────────────────────
 @router.post("/{booking_id}/assign", summary="Assign technician [Admin/CCO]")
 async def assign_technician(booking_id: UUID, payload: AssignTechnicianRequest, current_user: dict = Depends(AdminOrCCO), db: AsyncSession = Depends(get_db)):
-    booking = await _get_booking_or_404(db, booking_id)
-    booking.technician_id = UUID(payload.technician_id)
-    booking.status = BookingStatus.ASSIGNED
-    # Clear any deferred auto-assign flag since we're manually assigning now
-    if booking.notes and "[PENDING_AUTO_ASSIGN]" in booking.notes:
-        booking.notes = booking.notes.replace("[PENDING_AUTO_ASSIGN]", "").strip() or None
-    await _add_status_log(db, booking.id, BookingStatus.ASSIGNED, current_user["user_id"], payload.notes or "Technician assigned")
-    await db.commit()
-    return success_response(message="Technician assigned")
+    """Admin assignment is authoritative: accept the job on the technician's
+    behalf instead of leaving it as an offer that can time out or be rejected.
+    """
+    from app.api.v1.routes.assignments import accept_on_behalf, AcceptOnBehalfRequest
+    return await accept_on_behalf(
+        AcceptOnBehalfRequest(
+            booking_id=str(booking_id),
+            technician_id=payload.technician_id,
+            notes=payload.notes,
+        ),
+        current_user,
+        db,
+    )
 
 # ── CANCEL ─────────────────────────────────────────────────────
 @router.post("/{booking_id}/verify", summary="Verify booking [Admin/CCO]")

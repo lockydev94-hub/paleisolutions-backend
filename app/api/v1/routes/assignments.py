@@ -390,10 +390,16 @@ async def _apply_assignment(
     notes: str | None,
     score: float = 0.0,
     response_timeout_minutes: int = MAX_RESPONSE_MINUTES,
+    notify_offer: bool = True,
+    accept_immediately: bool = False,
 ) -> AssignmentHistory:
     """
     Core commit function.  Returns the newly created AssignmentHistory row.
     Fix D: timeout is capped at MAX_RESPONSE_MINUTES regardless of rules value.
+
+    accept_immediately=True is used for admin assignments made on behalf of a
+    technician: the booking/history are committed as ACCEPTED and no accept
+    offer is pushed to the captain app.
     """
     # Fix D — hard cap
     safe_timeout = min(response_timeout_minutes, MAX_RESPONSE_MINUTES)
@@ -412,21 +418,27 @@ async def _apply_assignment(
         booking.technician_id = technician.id
         _RESET_TO_ASSIGNED = {BookingStatus.PENDING, BookingStatus.CONFIRMED, BookingStatus.ASSIGNED, BookingStatus.ACCEPTED}
         if booking.status in _RESET_TO_ASSIGNED:
-            booking.status = BookingStatus.ASSIGNED
+            booking.status = BookingStatus.ACCEPTED if accept_immediately else BookingStatus.ASSIGNED
 
         new_assignment = AssignmentHistory(
             booking_id=booking.id,
             technician_id=technician.id,
             assigned_by=UUID(assigned_by) if assigned_by else None,
             assignment_type=assignment_type,
-            status=AssignmentStatus.ASSIGNED,
+            status=AssignmentStatus.ACCEPTED if accept_immediately else AssignmentStatus.ASSIGNED,
             score=score,
             notes=notes,
-            response_deadline=datetime.now(timezone.utc) + timedelta(minutes=safe_timeout),
+            response_deadline=None if accept_immediately else datetime.now(timezone.utc) + timedelta(minutes=safe_timeout),
             screen_shown_at=None,
         )
         db.add(new_assignment)
-        await _add_booking_log(db, booking, assigned_by, notes or f"{assignment_type.value.title()} assignment created")
+        await _add_booking_log(
+            db, booking, assigned_by,
+            notes or (
+                f"{assignment_type.value.title()} assignment accepted on behalf of technician"
+                if accept_immediately else f"{assignment_type.value.title()} assignment created"
+            ),
+        )
         await db.commit()
         await db.refresh(booking)
         await db.refresh(new_assignment)
@@ -467,13 +479,14 @@ async def _apply_assignment(
             "scheduled_time":   str(getattr(booking, "scheduled_slot", None) or ""),
             "response_deadline": iso(new_assignment.response_deadline) if new_assignment.response_deadline else None,
         }
-        track_task(publish_event(technician_room(str(technician.id)), WSEvent.ASSIGNMENT_CREATED, tech_payload))
+        if notify_offer:
+            track_task(publish_event(technician_room(str(technician.id)), WSEvent.ASSIGNMENT_CREATED, tech_payload))
     except Exception as ws_err:
         logger.warning(f"WS publish failed (non-critical): {ws_err}")
 
-    # ── FCM push ──────────────────────────────────────────────────────────────
+    # ── FCM push (offers only — immediate admin assignments are accepted later) ──
     try:
-        if technician.fcm_token:
+        if notify_offer and technician.fcm_token:
             track_task(send_booking_push(
                 fcm_token=technician.fcm_token,
                 assignment_id=str(new_assignment.id),
@@ -498,6 +511,8 @@ async def _apply_assignment(
     _booking_num    = booking.booking_number
 
     try:
+        if not notify_offer:
+            return new_assignment
         from app.models.notification import Notification as _Notif
         db.add(_Notif(
             user_id=technician.user_id,
@@ -1083,9 +1098,12 @@ async def accept_on_behalf(
                 payload.notes,
                 0.0,
                 rules.response_timeout_minutes,
+                notify_offer=False,
+                accept_immediately=True,
             )
-            # Deliberately NOT starting the two-phase watcher — this job is
-            # accepted now, an offer timeout would wrongly redispatch it.
+            # No watcher and no accept offer: the office accepted this job on
+            # the technician's behalf. The captain app receives the ACCEPTED
+            # event and opens it as a confirmed job.
             new_asgn.status = AssignmentStatus.ACCEPTED
             booking.status = BookingStatus.ACCEPTED
             await db.commit()
