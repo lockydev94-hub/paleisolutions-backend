@@ -24,7 +24,7 @@ from app.api.v1.schemas.booking import (
     RescheduleBookingRequest, AssignTechnicianRequest,
     CancelBookingRequest, SubmitInspectionRequest, VisitingChargeRequest
 )
-from app.api.deps import AdminOnly, AdminOrCCO, AnyAuthenticated
+from app.api.deps import AdminOnly, AdminOrCCO, AnyAuthenticated, require_roles
 from app.utils.response import success_response, iso
 from app.utils.notify import push_to_technician
 from pydantic import BaseModel
@@ -33,6 +33,14 @@ _BM = BaseModel   # alias used by legacy classes in this file
 _Opt = Optional  # alias used by legacy classes in this file
 
 router = APIRouter()
+SuperAdminOnly = require_roles("SUPER_ADMIN")
+
+
+class PermanentDeleteBookingRequest(_BM):
+    booking_number: str
+    confirmation: str
+    acknowledge: bool = False
+    reason: _Opt[str] = None
 
 
 def generate_booking_number():
@@ -1306,6 +1314,357 @@ async def list_bookings(
         "per_page": per_page,
         "pages": pages,
     })
+
+
+# ── PERMANENT BOOKING DELETION (SUPER ADMIN ONLY) ─────────────────────────
+async def _booking_delete_snapshot(db: AsyncSession, booking: Booking) -> dict:
+    """Read-only preview of every record that will be removed or unlinked."""
+    from sqlalchemy import text as _sql_text
+    from app.models.quotation import Quotation
+    from app.models.invoice import Invoice
+    from app.models.payment import PaymentTransaction
+    from app.models.refund import Refund
+    from app.models.assignment import AssignmentHistory
+    from app.models.technician import Technician, TechnicianRating
+    from app.models.commission import Commission
+    from app.models.wallet import Wallet, WalletTransaction
+
+    bid = booking.id
+    customer = (await db.execute(select(Customer).where(Customer.id == booking.customer_id))).scalar_one_or_none()
+    tech = (await db.execute(select(Technician).where(Technician.id == booking.technician_id))).scalar_one_or_none() if booking.technician_id else None
+
+    # Count every booking-linked table that actually exists in this database.
+    linked_tables = (await db.execute(_sql_text("""
+        SELECT table_name FROM information_schema.columns
+        WHERE table_schema = 'public' AND column_name = 'booking_id'
+        ORDER BY table_name
+    """))).scalars().all()
+    related_counts = {}
+    for table in linked_tables:
+        if table == "bookings":
+            continue
+        related_counts[table] = (await db.execute(
+            _sql_text(f'SELECT count(*) FROM "{table}" WHERE booking_id = :bid'),
+            {"bid": bid},
+        )).scalar_one()
+
+    wallet_txns = (await db.execute(
+        select(WalletTransaction).where(WalletTransaction.reference_id == str(bid))
+    )).scalars().all()
+    quotation_repeat_links = (await db.execute(_sql_text(
+        "SELECT count(*) FROM quotation_appliances WHERE repeat_booking_id = :bid"
+    ), {"bid": bid})).scalar_one()
+    booking_repeat_links = (await db.execute(_sql_text(
+        "SELECT count(*) FROM bookings WHERE repeat_of_booking_id = :bid"
+    ), {"bid": bid})).scalar_one()
+    related_counts["wallet_transactions"] = len(wallet_txns)
+    related_counts["quotation_repeat_links"] = quotation_repeat_links
+    related_counts["booking_repeat_links"] = booking_repeat_links
+
+    quotations = (await db.execute(
+        select(Quotation).where(Quotation.booking_id == bid).order_by(Quotation.created_at)
+    )).scalars().all()
+    invoices = (await db.execute(
+        select(Invoice).where(Invoice.booking_id == bid).order_by(Invoice.created_at)
+    )).scalars().all()
+    payments = (await db.execute(
+        select(PaymentTransaction).where(PaymentTransaction.booking_id == bid).order_by(PaymentTransaction.created_at)
+    )).scalars().all()
+    refunds = (await db.execute(
+        select(Refund).where(Refund.booking_id == bid).order_by(Refund.created_at)
+    )).scalars().all()
+    assignments = (await db.execute(
+        select(AssignmentHistory).where(AssignmentHistory.booking_id == bid).order_by(AssignmentHistory.created_at)
+    )).scalars().all()
+    ratings = (await db.execute(
+        select(TechnicianRating).where(TechnicianRating.booking_id == bid).order_by(TechnicianRating.created_at)
+    )).scalars().all()
+    commissions = (await db.execute(
+        select(Commission).where(Commission.booking_id == bid).order_by(Commission.created_at)
+    )).scalars().all()
+
+    # Wallet impact: reverse every booking-linked credit/debit, grouped by wallet.
+    wallet_ids = {t.wallet_id for t in wallet_txns}
+    wallets = (await db.execute(select(Wallet).where(Wallet.id.in_(wallet_ids)))).scalars().all() if wallet_ids else []
+    wallet_map = {w.id: w for w in wallets}
+    related_tech_ids = {w.technician_id for w in wallets if w.technician_id}
+    related_tech_ids.update(c.technician_id for c in commissions if c.technician_id)
+    related_tech_ids.update(a.technician_id for a in assignments if a.technician_id)
+    related_tech_ids.update(r.technician_id for r in ratings if r.technician_id)
+    tech_rows = (await db.execute(select(Technician).where(Technician.id.in_(related_tech_ids)))).scalars().all() if related_tech_ids else []
+    tech_map = {t.id: t for t in tech_rows}
+
+    wallet_adjustments = {}
+    wallet_txn_rows = []
+    for txn in wallet_txns:
+        txn_type = (txn.transaction_type or txn.type or "").upper()
+        is_credit = txn_type == "CREDIT"
+        amount = float(txn.amount or 0)
+        adj = wallet_adjustments.setdefault(txn.wallet_id, {
+            "wallet_id": str(txn.wallet_id), "credit_total": 0.0, "debit_total": 0.0,
+            "balance_delta": 0.0, "total_earned_delta": 0.0,
+        })
+        if is_credit:
+            adj["credit_total"] += amount
+            adj["balance_delta"] -= amount
+            adj["total_earned_delta"] -= amount
+        else:
+            adj["debit_total"] += amount
+            adj["balance_delta"] += amount
+        w = wallet_map.get(txn.wallet_id)
+        wallet_txn_rows.append({
+            "id": str(txn.id), "wallet_id": str(txn.wallet_id),
+            "transaction_type": txn_type or "DEBIT", "amount": amount,
+            "description": txn.description, "created_at": iso(txn.created_at),
+            "technician_name": tech_map.get(w.technician_id).name if w and w.technician_id in tech_map else None,
+        })
+
+    adjustment_rows = []
+    for wallet_id, adj in wallet_adjustments.items():
+        w = wallet_map.get(wallet_id)
+        current_balance = float(w.balance or 0) if w else 0.0
+        current_earned = float(w.total_earned or 0) if w else 0.0
+        adjustment_rows.append({
+            **adj,
+            "technician_name": tech_map.get(w.technician_id).name if w and w.technician_id in tech_map else None,
+            "current_balance": round(current_balance, 2),
+            "new_balance": round(current_balance + adj["balance_delta"], 2),
+            "current_total_earned": round(current_earned, 2),
+            "new_total_earned": round(max(0.0, current_earned + adj["total_earned_delta"]), 2),
+        })
+
+    payment_total = sum(float(p.amount or 0) for p in payments if getattr(p.status, "value", p.status) == "SUCCESS")
+    refund_total = sum(float(r.amount or 0) for r in refunds)
+    paid_commission = sum(float(c.commission_amount or 0) for c in commissions if c.status == "PAID")
+    commission_total = sum(float(c.commission_amount or 0) for c in commissions)
+    wallet_credit_total = sum(a["credit_total"] for a in adjustment_rows)
+    wallet_debit_total = sum(a["debit_total"] for a in adjustment_rows)
+
+    warnings = [
+        "This permanently removes the booking and its owned history. There is no undo.",
+    ]
+    if payment_total > 0:
+        warnings.append(
+            f"₹{payment_total:,.2f} in successful customer payments will be deleted. "
+            "Process any required gateway refund before deleting the booking."
+        )
+    if wallet_credit_total > 0 or wallet_debit_total > 0:
+        warnings.append(
+            f"Technician wallet ledger entries for this booking will be reversed "
+            f"(credits ₹{wallet_credit_total:,.2f}, debits ₹{wallet_debit_total:,.2f})."
+        )
+    if any(a["new_balance"] < 0 for a in adjustment_rows):
+        warnings.append("At least one technician wallet will end with a negative balance.")
+    if related_counts.get("stock_movements") or related_counts.get("technician_stock_logs"):
+        warnings.append("Inventory ledger entries are preserved and unlinked so stock history is not destroyed.")
+
+    return {
+        "booking": {
+            "id": str(booking.id),
+            "booking_number": booking.booking_number,
+            "status": getattr(booking.status, "value", booking.status),
+            "source": getattr(booking.source, "value", booking.source),
+            "priority": booking.priority,
+            "customer_name": customer.name if customer else None,
+            "customer_mobile": customer.mobile if customer else None,
+            "service_name": booking.service_name,
+            "technician_name": tech.name if tech else None,
+            "scheduled_date": iso(booking.scheduled_date),
+            "scheduled_slot": booking.scheduled_slot,
+            "created_at": iso(booking.created_at),
+            "total_amount": float(booking.total_amount or 0),
+        },
+        "related_counts": related_counts,
+        "quotations": [{
+            "id": str(q.id), "quotation_number": q.quotation_number,
+            "status": getattr(q.status, "value", q.status), "total_amount": float(q.total_amount or 0),
+            "created_at": iso(q.created_at),
+        } for q in quotations],
+        "invoices": [{
+            "id": str(i.id), "invoice_number": i.invoice_number,
+            "status": getattr(i.status, "value", i.status), "total_amount": float(i.total_amount or 0),
+            "balance_amount": float(i.balance_amount or 0), "created_at": iso(i.created_at),
+        } for i in invoices],
+        "payments": [{
+            "id": str(p.id), "transaction_number": p.transaction_number,
+            "method": getattr(p.method, "value", p.method), "status": getattr(p.status, "value", p.status),
+            "amount": float(p.amount or 0), "paid_at": iso(p.paid_at),
+        } for p in payments],
+        "refunds": [{
+            "id": str(r.id), "amount": float(r.amount or 0),
+            "status": getattr(r.status, "value", r.status), "created_at": iso(r.created_at),
+        } for r in refunds],
+        "assignments": [{
+            "id": str(a.id), "technician_name": tech_map.get(a.technician_id).name if a.technician_id in tech_map else None,
+            "status": getattr(a.status, "value", a.status), "assignment_type": getattr(a.assignment_type, "value", a.assignment_type),
+            "created_at": iso(a.created_at),
+        } for a in assignments],
+        "reviews": [{
+            "id": str(r.id), "technician_name": tech_map.get(r.technician_id).name if r.technician_id in tech_map else None,
+            "rating": r.rating, "review": r.review, "created_at": iso(r.created_at),
+        } for r in ratings],
+        "commissions": [{
+            "id": str(c.id), "technician_name": tech_map.get(c.technician_id).name if c.technician_id in tech_map else None,
+            "item_name": c.item_name, "item_type": c.item_type,
+            "commission_amount": float(c.commission_amount or 0), "status": c.status,
+        } for c in commissions],
+        "wallet_transactions": wallet_txn_rows,
+        "wallet_adjustments": adjustment_rows,
+        "financials": {
+            "invoice_total": round(sum(float(i.total_amount or 0) for i in invoices), 2),
+            "successful_payment_total": round(payment_total, 2),
+            "refund_total": round(refund_total, 2),
+            "commission_total": round(commission_total, 2),
+            "paid_commission_total": round(paid_commission, 2),
+            "wallet_credit_total": round(wallet_credit_total, 2),
+            "wallet_debit_total": round(wallet_debit_total, 2),
+        },
+        "warnings": warnings,
+        "preserved_links": [
+            "Inventory stock ledgers are unlinked; stock rows remain for accounting.",
+            "Direct sales and call logs are unlinked and retained.",
+        ],
+    }
+
+
+@router.get("/delete-preview", summary="Preview permanent booking deletion [Super Admin]")
+async def preview_permanent_booking_delete(
+    booking_number: str = Query(..., description="Exact booking number"),
+    current_user: dict = Depends(SuperAdminOnly),
+    db: AsyncSession = Depends(get_db),
+):
+    booking = (await db.execute(
+        select(Booking).where(func.lower(Booking.booking_number) == booking_number.strip().lower())
+    )).scalar_one_or_none()
+    if not booking:
+        raise HTTPException(status_code=404, detail="Booking not found for that booking number")
+    return success_response(data=await _booking_delete_snapshot(db, booking))
+
+
+@router.post("/permanent-delete", summary="Permanently delete a booking and related records [Super Admin]")
+async def permanently_delete_booking(
+    payload: PermanentDeleteBookingRequest,
+    current_user: dict = Depends(SuperAdminOnly),
+    db: AsyncSession = Depends(get_db),
+):
+    """Hard-delete one booking. Wallet credits/debits tied to the booking are
+    reversed before their ledger rows are removed. Inventory/direct-sale/call
+    ledgers are unlinked so accounting history survives.
+    """
+    from sqlalchemy import text as _sql_text
+    from app.models.quotation import Quotation, QuotationServiceItem, QuotationPartItem, QuotationStatusLog, QuotationAppliance
+    from app.models.invoice import Invoice
+    from app.models.payment import PaymentTransaction
+    from app.models.refund import Refund
+    from app.models.assignment import AssignmentHistory
+    from app.models.technician import Technician, TechnicianRating
+    from app.models.commission import Commission
+    from app.models.wallet import Wallet, WalletTransaction
+
+    booking = (await db.execute(
+        select(Booking).where(func.lower(Booking.booking_number) == payload.booking_number.strip().lower())
+    )).scalar_one_or_none()
+    if not booking:
+        raise HTTPException(status_code=404, detail="Booking not found for that booking number")
+    if not payload.acknowledge:
+        raise HTTPException(status_code=400, detail="Deletion acknowledgement is required")
+    if payload.confirmation.strip().lower() != booking.booking_number.lower():
+        raise HTTPException(status_code=400, detail="Confirmation must match the booking number exactly")
+
+    bid = booking.id
+    snapshot = await _booking_delete_snapshot(db, booking)
+
+    quotation_ids = (await db.execute(select(Quotation.id).where(Quotation.booking_id == bid))).scalars().all()
+    warranty_ids = (await db.execute(_sql_text(
+        "SELECT id FROM warranties WHERE booking_id = :bid"
+    ), {"bid": bid})).scalars().all()
+
+    # Reverse wallet ledger entries for this booking before deleting them.
+    wallet_txns = (await db.execute(
+        select(WalletTransaction).where(WalletTransaction.reference_id == str(bid))
+    )).scalars().all()
+    wallet_ids = {t.wallet_id for t in wallet_txns}
+    wallets = (await db.execute(select(Wallet).where(Wallet.id.in_(wallet_ids)))).scalars().all() if wallet_ids else []
+    wallet_map = {w.id: w for w in wallets}
+    for txn in wallet_txns:
+        w = wallet_map.get(txn.wallet_id)
+        if not w:
+            continue
+        is_credit = ((txn.transaction_type or txn.type or "").upper() == "CREDIT")
+        amount = float(txn.amount or 0)
+        w.balance = round(float(w.balance or 0) + (amount if not is_credit else -amount), 2)
+        if is_credit:
+            w.total_earned = round(max(0.0, float(w.total_earned or 0) - amount), 2)
+        await db.delete(txn)
+
+    async def _safe(label: str, sql: str, params: dict | None = None):
+        sp = f"sp_del_{label}"
+        await db.execute(_sql_text(f"SAVEPOINT {sp}"))
+        try:
+            await db.execute(_sql_text(sql), params or {"bid": bid})
+            await db.execute(_sql_text(f"RELEASE SAVEPOINT {sp}"))
+        except Exception as exc:
+            print(f"[WARN] booking delete step '{label}' skipped ({type(exc).__name__}: {exc})", flush=True)
+            await db.execute(_sql_text(f"ROLLBACK TO SAVEPOINT {sp}"))
+
+    # Self-references from other records must be cleared before deleting the booking.
+    await _safe("clear_repeat_quotations", "UPDATE quotation_appliances SET repeat_booking_id = NULL WHERE repeat_booking_id = :bid")
+    await _safe("clear_repeat_bookings", "UPDATE bookings SET repeat_of_booking_id = NULL WHERE repeat_of_booking_id = :bid")
+
+    # Quotation children first (quotations are referenced by invoices).
+    if quotation_ids:
+        await _safe("quotation_self_ref", "UPDATE quotations SET original_quotation_id = NULL WHERE original_quotation_id = ANY(:qids)", {"qids": list(quotation_ids)})
+        await _safe("quotation_service_items", "DELETE FROM quotation_service_items WHERE quotation_id = ANY(:qids)", {"qids": list(quotation_ids)})
+        await _safe("quotation_part_items", "DELETE FROM quotation_part_items WHERE quotation_id = ANY(:qids)", {"qids": list(quotation_ids)})
+        await _safe("quotation_status_logs", "DELETE FROM quotation_status_logs WHERE quotation_id = ANY(:qids)", {"qids": list(quotation_ids)})
+        await _safe("quotation_appliances", "DELETE FROM quotation_appliances WHERE quotation_id = ANY(:qids)", {"qids": list(quotation_ids)})
+
+    # Payments, collections, refunds and invoices.
+    await _safe("cash_collections", "DELETE FROM cash_collection_records WHERE booking_id = :bid")
+    await _safe("refunds", "DELETE FROM refunds WHERE booking_id = :bid")
+    await _safe("payments", "DELETE FROM payment_transactions WHERE booking_id = :bid")
+    await _safe("invoices", "DELETE FROM invoices WHERE booking_id = :bid")
+    await _safe("quotations", "DELETE FROM quotations WHERE booking_id = :bid")
+
+    # Warranty + appliance service history.
+    if warranty_ids:
+        await _safe("warranty_claims_by_warranty", "DELETE FROM warranty_claims WHERE warranty_id = ANY(:wids)", {"wids": list(warranty_ids)})
+    await _safe("warranty_claims_by_booking", "DELETE FROM warranty_claims WHERE booking_id = :bid")
+    await _safe("warranties", "DELETE FROM warranties WHERE booking_id = :bid")
+    await _safe("appliance_history", "DELETE FROM appliance_service_history WHERE booking_id = :bid")
+
+    # Booking-owned operational records.
+    await _safe("commissions", "DELETE FROM commissions WHERE booking_id = :bid")
+    await _safe("reviews", "DELETE FROM technician_ratings WHERE booking_id = :bid")
+    await _safe("assignments", "DELETE FROM assignment_history WHERE booking_id = :bid")
+    await _safe("tracking", "DELETE FROM tracking_locations WHERE booking_id = :bid")
+    await _safe("sla", "DELETE FROM sla_breaches WHERE booking_id = :bid")
+    await _safe("escalations", "DELETE FROM escalations WHERE booking_id = :bid")
+    await _safe("coupon_usage", "DELETE FROM coupon_usages WHERE booking_id = :bid")
+    await _safe("part_usage", "DELETE FROM booking_part_usage WHERE booking_id = :bid")
+
+    # Preserve accounting/inventory ledgers by unlinking them.
+    await _safe("unlink_stock", "UPDATE stock_movements SET booking_id = NULL WHERE booking_id = :bid")
+    await _safe("unlink_tech_stock", "UPDATE technician_stock_logs SET booking_id = NULL WHERE booking_id = :bid")
+    await _safe("unlink_direct_sales", "UPDATE direct_sales SET booking_id = NULL WHERE booking_id = :bid")
+    await _safe("unlink_call_logs", "UPDATE call_logs SET booking_id = NULL WHERE booking_id = :bid")
+
+    await _safe("status_logs", "DELETE FROM booking_status_logs WHERE booking_id = :bid")
+
+    # Final row. If any owned FK was missed, PostgreSQL rejects this delete and
+    # the whole transaction rolls back instead of committing a partial cleanup.
+    await db.delete(booking)
+    await db.commit()
+
+    return success_response(
+        data={
+            "booking_number": snapshot["booking"]["booking_number"],
+            "related_counts": snapshot["related_counts"],
+            "wallet_adjustments": snapshot["wallet_adjustments"],
+            "message": "Booking and owned related records permanently deleted",
+        },
+        message=f"Booking {snapshot['booking']['booking_number']} permanently deleted",
+    )
 
 # ── PUBLIC TRACK BOOKING (no auth — booking number and/or phone lookup) ────
 @router.get("/track", summary="Track booking by number or phone [Public, No Auth]")
