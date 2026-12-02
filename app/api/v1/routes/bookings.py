@@ -154,6 +154,27 @@ async def _cancel_booking(db: AsyncSession, booking: Booking, user_id: str, reas
     if booking.status in NON_CANCELLABLE:
         raise HTTPException(status_code=400, detail=f"Cannot cancel booking in {booking.status.value} state")
 
+    # Once the technician is on site the visit has a real cost. A direct cancel
+    # would silently void the visiting-charge invoice and erase that charge, so
+    # admins must use the protected path: raise a visiting charge invoice,
+    # collect the payment, then complete the cancellation.
+    ON_SITE_LOCKED = [
+        BookingStatus.ARRIVED, BookingStatus.INSPECTING, BookingStatus.IN_PROGRESS,
+        BookingStatus.WORK_STARTED, BookingStatus.WORK_PAUSED,
+        BookingStatus.QUOTATION_APPROVED, BookingStatus.INVOICE_GENERATED,
+        BookingStatus.PAYMENT_PENDING, BookingStatus.PAID,
+        BookingStatus.PENDING_VERIFICATION,
+    ]
+    if booking.status in ON_SITE_LOCKED:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Technician has already arrived at the customer address — direct cancellation "
+                "is blocked. Raise a Visiting Charge invoice, collect the payment, then "
+                "complete the booking as cancelled."
+            ),
+        )
+
     # An unpaid generated invoice is voided with the booking. Captured money must
     # be refunded/reversed first so cancellation can never erase a payment.
     booking_invoices = (await db.execute(
@@ -2043,6 +2064,92 @@ async def cancel_booking(booking_id: UUID, payload: CancelBookingRequest, curren
     )
 
 
+@router.post("/{booking_id}/complete-cancellation", summary="Complete a post-visit cancellation once the visiting charge is paid [Admin/CCO]")
+async def complete_visit_cancellation(
+    booking_id: UUID,
+    payload: CancelBookingRequest | None = None,
+    current_user: dict = Depends(AdminOrCCO),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Finishes the protected cancellation flow after the technician has visited:
+      1. A visiting-charge invoice exists and is fully paid.
+      2. The booking is marked CANCELLED — the paid invoice and payment stay in
+         the ledgers (never voided), so the visit revenue is preserved.
+    """
+    booking = await _get_booking_or_404(db, booking_id)
+    if booking.status != BookingStatus.PENDING_VERIFICATION:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Only a post-visit cancellation awaiting verification can be completed here "
+                f"(current status: {booking.status.value}). Raise a visiting charge first."
+            ),
+        )
+
+    booking_invoices = (await db.execute(
+        select(Invoice).where(Invoice.booking_id == booking.id, Invoice.is_active == True)
+    )).scalars().all()
+    if not booking_invoices:
+        raise HTTPException(
+            status_code=400,
+            detail="No visiting charge invoice found. Raise the visiting charge before completing the cancellation.",
+        )
+
+    outstanding = sum(max(float(inv.balance_amount or 0), 0) for inv in booking_invoices)
+    if outstanding > 0.01:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Collect the visiting charge payment first — ₹{outstanding:.2f} is still outstanding.",
+        )
+
+    reason = (
+        (payload.reason if payload and payload.reason else None)
+        or booking.cancelled_reason
+        or "Cancelled after visit — visiting charge collected"
+    )
+    collected = sum(float(inv.total_amount or 0) for inv in booking_invoices)
+
+    booking.status = BookingStatus.CANCELLED
+    booking.cancelled_reason = reason
+    booking.pre_cancel_status = None
+    await _add_status_log(
+        db, booking.id, BookingStatus.CANCELLED, current_user["user_id"],
+        f"Cancellation completed after visit — visiting charge ₹{collected:.2f} collected. {reason}",
+    )
+    await db.commit()
+
+    payload_ws = {
+        "booking_id": str(booking.id),
+        "booking_number": booking.booking_number,
+        "status": BookingStatus.CANCELLED.value,
+    }
+    track_task(publish_event(booking_room(str(booking.id)), WSEvent.BOOKING_STATUS_CHANGED, payload_ws))
+    track_task(publish_event(ADMIN_BOOKINGS_ROOM, WSEvent.BOOKING_STATUS_CHANGED, payload_ws))
+    if booking.customer_id:
+        try:
+            from app.utils.notify import push_to_customer as _ptc
+            track_task(_ptc(
+                db=db, customer_id=booking.customer_id,
+                title="Booking Cancelled ❌",
+                body=f"Booking {booking.booking_number} has been cancelled after the visit. {reason}".strip(),
+                notif_type="BOOKING",
+                data={"type": "BOOKING_CANCELLED", "booking_id": str(booking.id),
+                      "booking_number": booking.booking_number},
+            ))
+        except Exception:
+            pass
+
+    return success_response(
+        data={
+            "status": BookingStatus.CANCELLED.value,
+            "collected": collected,
+            "reason": reason,
+        },
+        message="Booking cancelled after visit — visiting charge preserved",
+    )
+
+
 @router.post("/{booking_id}/confirm-cancellation", summary="Confirm a pending cancellation request [Admin/CCO]")
 async def confirm_cancellation(
     booking_id: UUID,
@@ -2265,12 +2372,14 @@ async def initiate_visiting_charge(
         BookingStatus.ARRIVED,
         BookingStatus.INSPECTING,
         BookingStatus.IN_PROGRESS,
+        BookingStatus.WORK_STARTED,
+        BookingStatus.WORK_PAUSED,
         BookingStatus.QUOTATION_APPROVED,
     )
     if booking.status not in allowed_statuses:
         raise HTTPException(
             status_code=400,
-            detail=f"Visiting charge can only be initiated when status is ARRIVED, INSPECTING, IN_PROGRESS, or QUOTATION_APPROVED. Current: {booking.status.value}",
+            detail=f"Visiting charge can only be initiated when status is ARRIVED, INSPECTING, IN_PROGRESS, WORK_STARTED, WORK_PAUSED, or QUOTATION_APPROVED. Current: {booking.status.value}",
         )
 
     # ── Validate amount ───────────────────────────────────────────────────────

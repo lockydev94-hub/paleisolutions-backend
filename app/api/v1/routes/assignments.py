@@ -415,6 +415,14 @@ async def _apply_assignment(
         )
 
     try:
+        _stage_before = booking.status.value
+        _previous_technician_name = None
+        if booking.technician_id and booking.technician_id != technician.id:
+            _previous_tech = (
+                await db.execute(select(Technician).where(Technician.id == booking.technician_id))
+            ).scalar_one_or_none()
+            _previous_technician_name = _previous_tech.name if _previous_tech else None
+
         booking.technician_id = technician.id
         _RESET_TO_ASSIGNED = {BookingStatus.PENDING, BookingStatus.CONFIRMED, BookingStatus.ASSIGNED, BookingStatus.ACCEPTED}
         if booking.status in _RESET_TO_ASSIGNED:
@@ -432,13 +440,24 @@ async def _apply_assignment(
             screen_shown_at=None,
         )
         db.add(new_assignment)
-        await _add_booking_log(
-            db, booking, assigned_by,
-            notes or (
-                f"{assignment_type.value.title()} assignment accepted on behalf of technician"
-                if accept_immediately else f"{assignment_type.value.title()} assignment created"
-            ),
-        )
+        if _previous_technician_name:
+            _assignment_note = (
+                f"Reassigned from {_previous_technician_name} to {technician.name} "
+                f"at stage {_stage_before}"
+            )
+            if notes:
+                _assignment_note += f" — {notes}"
+            elif accept_immediately:
+                _assignment_note += " — accepted on behalf of technician"
+            else:
+                _assignment_note += f" — {assignment_type.value.title()} assignment created"
+        elif notes:
+            _assignment_note = notes
+        elif accept_immediately:
+            _assignment_note = f"{assignment_type.value.title()} assignment accepted on behalf of technician"
+        else:
+            _assignment_note = f"{assignment_type.value.title()} assignment created"
+        await _add_booking_log(db, booking, assigned_by, _assignment_note)
         await db.commit()
         await db.refresh(booking)
         await db.refresh(new_assignment)
@@ -544,21 +563,31 @@ async def _apply_assignment(
 #  _mark_old_assignments_reassigned  — Fix E helper
 # ════════════════════════════════════════════════════════════════════════════════
 
-async def _mark_old_assignments_reassigned(db: AsyncSession, booking_id: UUID, notify_techs: bool = True) -> None:
+async def _mark_old_assignments_reassigned(
+    db: AsyncSession,
+    booking_id: UUID,
+    notify_techs: bool = True,
+    exclude_technician_id: UUID | None = None,
+) -> None:
     """
     Mark all pending (ASSIGNED) and accepted (ACCEPTED) AssignmentHistory rows for
     this booking as REASSIGNED and send a cancellation push to affected technicians
     so their IncomingBookingScreen dismisses itself via the ASSIGNMENT_AUTO_CANCELLED
     WS event.  Including ACCEPTED rows prevents a stale accepted assignment from
     surviving a reassign and ensures the displaced technician is notified.
+
+    exclude_technician_id keeps a pending offer that is being accepted in place
+    from being cancelled along with the old technician's assignments.
     """
+    conditions = [
+        AssignmentHistory.booking_id == booking_id,
+        AssignmentHistory.status.in_([AssignmentStatus.ASSIGNED, AssignmentStatus.ACCEPTED]),
+    ]
+    if exclude_technician_id is not None:
+        conditions.append(AssignmentHistory.technician_id != exclude_technician_id)
+
     pending = (
-        await db.execute(
-            select(AssignmentHistory).where(
-                AssignmentHistory.booking_id == booking_id,
-                AssignmentHistory.status.in_([AssignmentStatus.ASSIGNED, AssignmentStatus.ACCEPTED]),
-            )
-        )
+        await db.execute(select(AssignmentHistory).where(*conditions))
     ).scalars().all()
 
     for asgn in pending:
@@ -1021,7 +1050,10 @@ async def accept_on_behalf(
 
         _ACCEPTABLE = {
             BookingStatus.PENDING, BookingStatus.CONFIRMED, BookingStatus.ASSIGNED,
-            BookingStatus.ACCEPTED, BookingStatus.RESCHEDULED,
+            BookingStatus.ACCEPTED, BookingStatus.EN_ROUTE, BookingStatus.ARRIVED,
+            BookingStatus.INSPECTING, BookingStatus.IN_PROGRESS,
+            BookingStatus.WORK_STARTED, BookingStatus.WORK_PAUSED,
+            BookingStatus.QUOTATION_APPROVED, BookingStatus.RESCHEDULED,
         }
         if booking.status not in _ACCEPTABLE:
             raise HTTPException(status_code=400, detail=f"Booking is {booking.status.value} and cannot be accepted")
@@ -1055,6 +1087,22 @@ async def accept_on_behalf(
         _cancel_existing_watcher(booking_id_str)
         role = current_user["role"]
         reused = False
+        _stage_before = booking.status.value
+        _old_tech_name = None
+
+        # Reassignment: retire the previous technician's accepted/pending rows and
+        # notify them, while leaving a pending offer for the newly chosen technician
+        # untouched so it can be accepted in place below. The booking keeps its
+        # current stage (ARRIVED / INSPECTING / IN_PROGRESS …) so the new technician
+        # continues the same visit instead of restarting the workflow.
+        if booking.technician_id and booking.technician_id != technician.id:
+            _old_tech = (
+                await db.execute(select(Technician).where(Technician.id == booking.technician_id))
+            ).scalar_one_or_none()
+            _old_tech_name = _old_tech.name if _old_tech else None
+            await _mark_old_assignments_reassigned(
+                db, booking.id, notify_techs=True, exclude_technician_id=technician.id,
+            )
 
         pending_row = (await db.execute(
             select(AssignmentHistory).where(
@@ -1074,8 +1122,6 @@ async def accept_on_behalf(
             new_asgn = pending_row
         else:
             # Path B — no pending offer: create manual assignment, accept immediately
-            await _mark_old_assignments_reassigned(db, booking.id, notify_techs=True)
-
             _slot = getattr(booking, "scheduled_slot", None)
             _date = getattr(booking, "scheduled_date", None)
             if _slot and _date:
@@ -1102,17 +1148,26 @@ async def accept_on_behalf(
                 accept_immediately=True,
             )
             # No watcher and no accept offer: the office accepted this job on
-            # the technician's behalf. The captain app receives the ACCEPTED
-            # event and opens it as a confirmed job.
+            # the technician's behalf. _apply_assignment already committed the
+            # ACCEPTED row; keep any on-site stage (ARRIVED / INSPECTING /
+            # IN_PROGRESS / …) so progress carries over to the new technician.
             new_asgn.status = AssignmentStatus.ACCEPTED
-            booking.status = BookingStatus.ACCEPTED
+            if booking.status in (
+                BookingStatus.PENDING, BookingStatus.CONFIRMED,
+                BookingStatus.ASSIGNED, BookingStatus.RESCHEDULED,
+            ):
+                booking.status = BookingStatus.ACCEPTED
             await db.commit()
 
-        await _add_booking_log(
-            db, booking, current_user["user_id"],
-            f"Booking ACCEPTED by {role} on behalf of technician {technician.name}",
-        )
-        await db.commit()
+        if reused:
+            # Path B is already logged by _apply_assignment — log only here so the
+            # timeline never shows the same acceptance twice.
+            await _add_booking_log(
+                db, booking, current_user["user_id"],
+                f"Booking ACCEPTED by {role} on behalf of technician {technician.name}"
+                + (f" — reassigned from {_old_tech_name} at stage {_stage_before}" if _old_tech_name else ""),
+            )
+            await db.commit()
 
         acc_payload = {
             "booking_id":      str(booking.id),
