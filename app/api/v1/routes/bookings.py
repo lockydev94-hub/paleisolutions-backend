@@ -2195,6 +2195,27 @@ async def reject_cancellation(
 # ── LIFECYCLE ACTIONS ──────────────────────────────────────────
 async def _transition(booking_id: UUID, new_status: BookingStatus, current_user: dict, db: AsyncSession, notes: str = None):
     booking = await _get_booking_or_404(db, booking_id)
+    # Idempotent: a repeated click (or a stale client) must not append a duplicate
+    # status-log row and re-fire notifications for the stage it already reached.
+    if booking.status == new_status:
+        return success_response(
+            data={"status": booking.status.value},
+            message=f"Booking is already in {new_status.value} status",
+        )
+    # Only the next stage in the visit workflow may be entered — prevents
+    # ACCEPTED → ARRIVED jumps and regressions back to an earlier stage.
+    _PREV_STATUSES = {
+        BookingStatus.EN_ROUTE: {BookingStatus.ASSIGNED, BookingStatus.ACCEPTED, BookingStatus.TECHNICIAN_ACCEPTED},
+        BookingStatus.ARRIVED:  {BookingStatus.EN_ROUTE, BookingStatus.ACCEPTED, BookingStatus.RESCHEDULED},
+        BookingStatus.INSPECTING: {BookingStatus.ARRIVED},
+    }
+    if new_status in _PREV_STATUSES and booking.status not in _PREV_STATUSES[new_status]:
+        allowed = ", ".join(s.value for s in _PREV_STATUSES[new_status])
+        raise HTTPException(
+            status_code=400,
+            detail=(f"Cannot mark {new_status.value.replace('_', ' ').title()}: booking is "
+                    f"{booking.status.value.replace('_', ' ').title()}. Expected one of: {allowed}."),
+        )
     # These transitions (arrived / start-inspection / start-work / complete-work / etc.)
     # describe a technician's on-site progress — they make no sense without one assigned.
     if not booking.technician_id:
